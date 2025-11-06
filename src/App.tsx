@@ -1,412 +1,253 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { io, Socket } from "socket.io-client";
 
-type Role = "setter" | "guesser";
-type CellState = "correct" | "present" | "absent" | "empty";
+import Board from "./components/Board";
+import KeyboardMobile from "./components/KeyboardMobile";
+import KeyboardDesktop from "./components/KeyboardDesktop";
+import Lobby from "./components/Lobby";
+import SetWordModal from "./components/SetWordModal";
+import wordList from "./data/words.json";
 
-// CRITICAL: Use VITE_API_URL with fallback
-const API_URL = import.meta.env.VITE_API_URL?.trim();
-if (!API_URL) {
-  console.error("VITE_API_URL is missing! Add it in Vercel → Settings → Environment Variables");
-}
+const VALID_WORDS = new Set(wordList.words.map((w) => w.toUpperCase()));
+const API_URL = import.meta.env.VITE_API_URL || "http://localhost:4000";
 
-const socket: Socket = io(API_URL || "http://localhost:4000", {
+const socket: Socket = io("/", {
   autoConnect: false,
   transports: ["websocket"],
+  reconnection: true,
+  reconnectionAttempts: Infinity,
+  reconnectionDelay: 1000,
+  reconnectionDelayMax: 5000,
+  timeout: 20000,
+  pingInterval: 25000,
+  pingTimeout: 120000,
+  extraHeaders: { "ngrok-skip-browser-warning": "true" },
 });
 
 export default function App() {
-  const [room, setRoom] = useState<string | null>(null);
-  const [role, setRole] = useState<Role | null>(null);
-  const roleRef = useRef<Role | null>(null);
-  useEffect(() => { roleRef.current = role; }, [role]);
-
-  const [showModal, setShowModal] = useState(false);
-  const [guesses, setGuesses] = useState<string[]>([]);
-  const [feedbacks, setFeedbacks] = useState<CellState[][]>([]);
-  const [current, setCurrent] = useState("");
-  const [gameOver, setGameOver] = useState(false);
-  const [won, setWon] = useState(false);
-  const [errorMsg, setErrorMsg] = useState("");
-  const [started, setStarted] = useState(false);
-  const [round, setRound] = useState(1);
   const [isConnecting, setIsConnecting] = useState(true);
   const [connectError, setConnectError] = useState(false);
+  const [room, setRoom] = useState<string | null>(null);
+  const [role, setRole] = useState<"setter" | "guesser" | null>(null);
+  const [started, setStarted] = useState(false);
+  const [guesses, setGuesses] = useState<string[]>([]);
+  const [feedbacks, setFeedbacks] = useState<string[][]>([]);
+  const [current, setCurrent] = useState("");
+  const [round, setRound] = useState(1);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [gameOver, setGameOver] = useState(false);
+  const [won, setWon] = useState(false);
+  const [swapMessage, setSwapMessage] = useState("");
+  const [showModal, setShowModal] = useState(false);
+  const [letterStates, setLetterStates] = useState<Record<string, string>>({});
+  const [shake, setShake] = useState(false); // NEW: Shake animation trigger
 
-  const handleKey = useCallback(
-    (key: string) => {
-      if (gameOver || role !== "guesser") return;
-      if (key === "ENTER" && current.length === 5) {
-        socket.emit("guess", { room: room!, guess: current });
-      } else if (key === "BACKSPACE") {
-        setCurrent(c => c.slice(0, -1));
-      } else if (/^[A-Z]$/.test(key) && current.length < 5) {
-        setCurrent(c => c + key);
-      }
-    },
-    [current, gameOver, role, room]
-  );
+  const currentGuessRef = useRef("");
 
+  // --- Socket Setup ---
   useEffect(() => {
-    // FIXED: Connect only after DOM is ready
-    const timer = setTimeout(() => {
-      if (API_URL) {
-        console.log("Connecting to server:", API_URL);
-        socket.connect();
-      } else {
-        setConnectError(true);
-      }
-      setIsConnecting(false);
-    }, 200);
+    socket.connect();
 
     socket.on("connect", () => {
-      console.log("Connected to server:", socket.id);
-      setErrorMsg("");
+      setIsConnecting(false);
       setConnectError(false);
     });
 
-    socket.on("disconnect", (reason) => {
-      console.log("Disconnected:", reason);
-      setErrorMsg(`Disconnected: ${reason}`);
-    });
+    socket.on("connect_error", () => setConnectError(true));
+    socket.on("disconnect", () => setIsConnecting(true));
 
-    socket.on("connect_error", (err) => {
-      console.error("Connection failed:", err.message);
-      setErrorMsg("Cannot reach server. Check URL.");
-      setConnectError(true);
-    });
-
-    socket.on("room-created", ({ room, role }: { room: string; role: Role }) => {
+    socket.on("room-created", ({ room, role }) => {
       setRoom(room);
       setRole(role);
-      setShowModal(role === "setter");
+      setErrorMsg("");
+      setShowModal(true);
     });
 
-    socket.on("room-joined", ({ room, role }: { room: string; role: Role }) => {
+    socket.on("room-joined", ({ room, role }) => {
       setRoom(room);
       setRole(role);
+      setErrorMsg("");
     });
 
-    socket.on("opponent-joined", () => {
-      if (roleRef.current === "setter") setShowModal(true);
-    });
+    socket.on("error", (msg) => setErrorMsg(msg));
 
     socket.on("game-started", () => {
-      setGuesses([]);
-      setFeedbacks([]);
-      setCurrent("");
-      setGameOver(false);
-      setWon(false);
-      setErrorMsg("");
-      setShowModal(false);
       setStarted(true);
-    });
-
-    socket.on("guess-result", ({ guess, feedback, won, over }: any) => {
-      setGuesses(g => [...g, guess]);
-      setFeedbacks(f => [...f, feedback]);
-      setCurrent("");
-      if (over) {
-        setGameOver(true);
-        setWon(won);
-      }
-    });
-
-    socket.on("roles-swapped", ({ newRole }: { newRole: Role }) => {
-      setRole(newRole);
-      setShowModal(newRole === "setter");
-      setStarted(false);
       setGuesses([]);
       setFeedbacks([]);
       setCurrent("");
       setGameOver(false);
       setWon(false);
-      setRound(r => r + 1);
     });
 
-    socket.on("error", (msg: string) => setErrorMsg(msg));
+    socket.on("guess-result", ({ guess, feedback, won, over }) => {
+      setGuesses((prev) => [...prev, guess]);
+      setFeedbacks((prev) => [...prev, feedback]);
+      setGameOver(over);
+      setWon(won);
+
+      setLetterStates((prev) => {
+        const updated = { ...prev };
+        guess.split("").forEach((ch, i) => {
+          updated[ch] = feedback[i];
+        });
+        return updated;
+      });
+    });
+
+    socket.on("roles-swapped", ({ newRole }) => {
+      setRole(newRole);
+      setLetterStates({});
+      setSwapMessage(newRole === "setter" ? "You are now the Setter!" : "You are now the Guesser!");
+      setTimeout(() => setSwapMessage(""), 3000);
+      setStarted(false);
+      setRound((r) => r + 1);
+      if (newRole === "setter") setShowModal(true);
+    });
 
     return () => {
-      clearTimeout(timer);
-      socket.off();
       socket.disconnect();
+      socket.removeAllListeners();
     };
   }, []);
 
+  // --- Room Handlers ---
   const createRoom = () => socket.emit("create");
-  const joinRoom = (code: string) => {
-    const c = code.trim().toUpperCase();
-    if (c) socket.emit("join", { room: c });
-  };
+  const joinRoom = (roomCode: string) => socket.emit("join", { room: roomCode.toUpperCase() });
 
+  // --- Handle Key Input ---
+  const handleKey = useCallback(
+    (key: string) => {
+      if (gameOver || role !== "guesser" || !started) return;
+
+      if (key === "BACKSPACE") {
+        setCurrent((c) => c.slice(0, -1));
+        return;
+      }
+
+      if (key === "ENTER") {
+        if (current.length !== 5) return;
+
+        if (!VALID_WORDS.has(current.toUpperCase())) {
+          // Trigger shake animation
+          setErrorMsg("Invalid word");
+          setShake(true);
+          setTimeout(() => setShake(false), 600);
+          setTimeout(() => setErrorMsg(""), 1200);
+          return;
+        }
+
+        socket.emit("guess", { room, guess: current.toUpperCase() });
+        setCurrent("");
+        return;
+      }
+
+      if (/^[A-Z]$/.test(key) && current.length < 5) {
+        setCurrent((c) => c + key);
+      }
+    },
+    [current, gameOver, role, started, room]
+  );
+
+  // --- Physical Keyboard Support ---
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
+    const listener = (e: KeyboardEvent) => {
+      if (role !== "guesser" || !started || gameOver) return;
       if (e.key === "Enter") handleKey("ENTER");
       else if (e.key === "Backspace") handleKey("BACKSPACE");
       else if (/^[a-zA-Z]$/.test(e.key)) handleKey(e.key.toUpperCase());
     };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [handleKey]);
 
-  useEffect(() => {
-    setStarted(false);
-  }, [room]);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, [handleKey, role, started, gameOver]);
 
-  useEffect(() => {
-    if (gameOver && room) {
-      const timer = setTimeout(() => {
-        socket.emit("request-role-swap", { room });
-      }, 2000);
-      return () => clearTimeout(timer);
-    }
-  }, [gameOver, room]);
-
-  // FIXED: Show loading, error, or lobby
-  if (isConnecting) {
+  // --- Screens ---
+  if (isConnecting)
     return (
-      <div className="app-container" style={{ textAlign: "center", padding: "2rem" }}>
-        <h1 className="title">Wordle Duel</h1>
-        <p style={{ color: "#9ca3af" }}>Connecting to server...</p>
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#121213] text-white">
+        <h1 className="mb-2 text-4xl font-bold">Wordle Duel</h1>
+        <p className="text-lg text-gray-400">Connecting…</p>
       </div>
     );
-  }
 
-  if (!API_URL || connectError) {
+  if (connectError)
     return (
-      <div className="app-container" style={{ textAlign: "center", padding: "2rem" }}>
-        <h1 className="title">Wordle Duel</h1>
-        <p style={{ color: "#ef4444", margin: "1rem 0" }}>
-          {API_URL ? "Cannot connect to server" : "VITE_API_URL not set"}
-        </p>
-        <p style={{ color: "#9ca3af", fontSize: "0.9rem" }}>
-          {API_URL ? "Check server URL" : "Add VITE_API_URL in Vercel"}
-        </p>
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#121213] text-white">
+        <h1 className="mb-2 text-4xl font-bold">Wordle Duel</h1>
+        <p className="text-lg text-red-500">Cannot connect</p>
       </div>
     );
-  }
 
-  if (!room) {
-    return <Lobby onCreate={createRoom} onJoin={joinRoom} error={errorMsg} />;
-  }
+  if (!room) return <Lobby onCreate={createRoom} onJoin={joinRoom} error={errorMsg} />;
 
-  const letterStates = feedbacks
-    .flatMap((row, i) => row.map((state, j) => ({ letter: guesses[i][j], state })))
-    .reduce((acc, { letter, state }) => {
-      if (!acc[letter] || priority(state) > priority(acc[letter])) acc[letter] = state;
-      return acc;
-    }, {} as Record<string, CellState>);
-
-  function priority(s: CellState) {
-    return s === "correct" ? 2 : s === "present" ? 1 : 0;
-  }
-
-  // === GUESSER VIEW ===
-  if (role === "guesser") {
-    if (!started) {
-      return (
-        <div className="app-container">
-          <h1 className="title">Wordle Duel</h1>
-          <p className="room-code">Room: {room} • Round {round}</p>
-          {errorMsg && <p className="error">{errorMsg}</p>}
-          <p className="status">Waiting for setter to lock the word...</p>
-        </div>
-      );
-    }
-
+  if (role === "guesser" && !started)
     return (
-      <div className="app-container">
-        <h1 className="title">Wordle Duel</h1>
-        <p className="room-code">Room: {room} • Round {round}</p>
-        {errorMsg && <p className="error">{errorMsg}</p>}
-        <div className="status-row">
-          <div>Attempts: {guesses.length} / 6</div>
-          <div>{gameOver ? (won ? "You won!" : "You lost!") : "Good luck!"}</div>
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#121213] text-white p-4">
+        <h1 className="mb-2 text-4xl font-bold">Wordle Duel</h1>
+        <p className="text-lg text-gray-400">
+          Room: <span className="font-mono text-gray-300">{room}</span> • Round {round}
+        </p>
+        <p className="mt-4 text-lg text-gray-500">Waiting for setter to lock the word…</p>
+      </div>
+    );
+
+  if (role === "guesser")
+    return (
+      <div className="flex min-h-screen flex-col items-center bg-[#121213] text-white p-4">
+        <h1 className="mb-2 text-4xl font-bold">Wordle Duel</h1>
+        <p className="text-lg text-gray-400">
+          Room: <span className="font-mono text-gray-300">{room}</span> • Round {round}
+        </p>
+
+        <div className="flex-1 flex flex-col justify-between w-full items-center">
+          <Board guesses={guesses} feedbacks={feedbacks} current={current} shake={shake} />
+          <p className="mt-2 text-red-500 text-lg h-6">{errorMsg}</p>
+
+          <div className="fixed bottom-0 left-0 right-0 bg-[#121213] px-1 sm:px-3 pb-safe pb-2 sm:pb-4">
+            <div className="max-w-[500px] sm:max-w-[700px] mx-auto">
+              {/* Mobile keyboard */}
+              <div className="sm:hidden">
+                <KeyboardMobile onKey={handleKey} letterStates={letterStates} disabled={gameOver} />
+              </div>
+              {/* Desktop keyboard */}
+              <div className="hidden sm:block">
+                <KeyboardDesktop onKey={handleKey} letterStates={letterStates} disabled={gameOver} />
+              </div>
+            </div>
+          </div>
         </div>
-        <Board guesses={guesses} feedbacks={feedbacks} current={current} />
-        <Keyboard onKey={handleKey} letterStates={letterStates} disabled={gameOver} />
+
         {gameOver && (
-          <p className={`game-over ${won ? "" : "lost"}`}>
-            {won ? "YOU WON! Get ready to set the word..." : "YOU LOST! Your turn to set..."}
+          <p className="mt-6 animate-pulse text-2xl font-semibold text-white">
+            {swapMessage || (won ? "YOU WON!" : "YOU LOST!")}
           </p>
         )}
       </div>
     );
-  }
 
-  // === SETTER VIEW ===
   if (role === "setter") {
-    if (started) {
+    if (started)
       return (
-        <div className="app-container">
-          <h1 className="title">Wordle Duel</h1>
-          <p className="room-code">Room: {room} • Round {round}</p>
-          {errorMsg && <p className="error">{errorMsg}</p>}
+        <div className="flex min-h-screen flex-col items-center bg-[#121213] text-white p-4">
+          <h1 className="mb-2 text-4xl font-bold">Wordle Duel</h1>
+          <p className="text-lg text-gray-400">
+            Room: <span className="font-mono text-gray-300">{room}</span> • Round {round}
+          </p>
           <Board guesses={guesses} feedbacks={feedbacks} current={current} />
-          {gameOver && (
-            <p className={`game-over ${won ? "" : "lost"}`}>
-              {won ? "YOU WON! Get ready to guess..." : "YOU LOST! Your turn to guess..."}
-            </p>
-          )}
         </div>
       );
-    }
 
     return (
-      <div className="app-container">
-        <h1 className="title">Wordle Duel</h1>
-        <p className="room-code">Room: {room} • Round {round}</p>
-        {errorMsg && <p className="error">{errorMsg}</p>}
-        {showModal && <SetWordModal room={room!} socket={socket} onClose={() => setShowModal(false)} />}
-        {!showModal && <p className="status">Waiting for guesser to join...</p>}
+      <div className="flex min-h-screen flex-col items-center bg-[#121213] text-white p-4">
+        <h1 className="mb-2 text-4xl font-bold">Wordle Duel</h1>
+        <p className="text-lg text-gray-400">
+          Room: <span className="font-mono text-gray-300">{room}</span> • Round {round}
+        </p>
+        {showModal && <SetWordModal room={room} socket={socket} onClose={() => setShowModal(false)} />}
       </div>
     );
   }
 
   return null;
-}
-
-// === BOARD ===
-function Board({ guesses, feedbacks, current }: { guesses: string[]; feedbacks: CellState[][]; current: string }) {
-  const rows = [
-    ...guesses.map((g, i) => ({
-      word: g,
-      fb: feedbacks[i],
-      revealed: true
-    })),
-    { word: current.padEnd(5, " "), fb: Array(5).fill("empty" as CellState), revealed: false },
-    ...Array.from({ length: 5 - guesses.length }, () => ({
-      word: "     ",
-      fb: Array(5).fill("empty" as CellState),
-      revealed: false
-    }))
-  ].slice(0, 6);
-
-  return (
-    <div className="board">
-      {rows.map((row, i) => (
-        <div key={i} className="row">
-          {row.word.split("").map((letter, j) => {
-            const state = row.fb[j];
-            let className = "tile";
-            if (row.revealed && state !== "empty") {
-              className += ` revealed ${state}`;
-            } else if (letter !== " ") {
-              className += " filled";
-            }
-            return (
-              <div key={j} className={className}>
-                <span>{letter}</span>
-              </div>
-            );
-          })}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-// === KEYBOARD ===
-function Keyboard({ onKey, letterStates, disabled }: any) {
-  const rows = [
-    ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
-    ["A", "S", "D", "F", "G", "H", "J", "K", "L"],
-    ["ENTER", "Z", "X", "C", "V", "B", "N", "M", "BACKSPACE"],
-  ];
-
-  const getKeyClass = (k: string) => {
-    const state = letterStates?.[k];
-    let className = "key";
-    if (state === "correct") className += " correct";
-    else if (state === "present") className += " present";
-    else if (state === "absent") className += " absent";
-    if (k === "ENTER" || k === "BACKSPACE") className += " wide";
-    if (disabled) className += " disabled";
-    return className;
-  };
-
-  return (
-    <div className="keyboard">
-      {rows.map((row, i) => (
-        <div key={i} className="keyboard-row">
-          {row.map(k => (
-            <button
-              key={k}
-              onClick={() => !disabled && onKey(k)}
-              disabled={disabled}
-              className={getKeyClass(k)}
-            >
-              {k === "BACKSPACE" ? "Backspace" : k}
-            </button>
-          ))}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-// === MODAL ===
-function SetWordModal({ room, socket, onClose }: any) {
-  const [word, setWord] = useState("");
-  const [error, setError] = useState("");
-
-  const submit = () => {
-    const w = word.toUpperCase().trim();
-    if (!/^[A-Z]{5}$/.test(w)) {
-      setError("Exactly 5 letters");
-      return;
-    }
-    socket.emit("set-word", { room, word: w });
-    onClose();
-  };
-
-  return (
-    <div className="modal-overlay">
-      <div className="modal">
-        <h2>Set Secret Word</h2>
-        <input
-          autoFocus
-          value={word}
-          onChange={e => {
-            setWord(e.target.value.toUpperCase().slice(0, 5));
-            setError("");
-          }}
-          onKeyDown={e => e.key === "Enter" && submit()}
-          className="modal-input"
-          placeholder="_____"
-        />
-        {error && <p style={{ color: '#ef4444', marginTop: '0.5rem' }}>{error}</p>}
-        <div className="modal-buttons">
-          <button onClick={submit} className="btn btn-primary">Lock Word</button>
-          <button onClick={onClose} className="btn btn-secondary">Cancel</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// === LOBBY ===
-function Lobby({ onCreate, onJoin, error }: any) {
-  const [code, setCode] = useState("");
-  return (
-    <div className="lobby">
-      <h1 className="title">Wordle Duel</h1>
-      <button onClick={onCreate} className="btn btn-primary" style={{ width: '100%', padding: '1rem', fontSize: '1.25rem' }}>
-        Create New Game
-      </button>
-      <div className="lobby-input-group">
-        <input
-          placeholder="Room code"
-          value={code}
-          onChange={e => setCode(e.target.value.toUpperCase())}
-          maxLength={6}
-          className="lobby-input"
-        />
-        <button onClick={() => onJoin(code)} className="btn btn-primary">
-          Join
-        </button>
-      </div>
-      {error && <p className="error">{error}</p>}
-    </div>
-  );
 }
